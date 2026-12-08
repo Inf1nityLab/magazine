@@ -1,0 +1,436 @@
+Рецепты Dev Engine — дополнение к инструкции Code Mode, которую тебе уже прислали.
+
+## Рецепт: Telegram-бот записи
+
+В проекте может быть несколько ботов, у каждого своё имя; новый бот — та же программа с другим именем. Имя задаёт строка `const NAME = "bot"` в начале программы (строчные латинские буквы и цифры, до 16 знаков): для бота с именем `shop` секреты `TG_SHOP_TOKEN` и `TG_SHOP_WEBHOOK_SECRET`, функция `tg-shop`, таблицы `tg_shop_services`, `tg_shop_sessions`, `tg_shop_bookings`, `tg_shop_settings`. Боты с разными именами не делят ни секреты, ни настройки, ни таблицы. Один бот = одно имя: не запускай бота с именем, которое уже занято. Для первого бота оставь `bot` (функция `tg-bot`, таблицы `tg_bot_*`, секреты `TG_BOT_TOKEN`, `TG_BOT_WEBHOOK_SECRET`).
+
+Что строит программа (для имени `bot`): таблицы услуг, диалогов, записей и настроек; функцию `tg-bot`; секреты. Бот: `/start` → услуга → время → подтверждение (inline-кнопки), запись в таблицу `tg_bot_bookings`, ответ клиенту и уведомление мастеру. Двойную запись на одно время не даёт уникальный индекс. Webhook проверяет секретный заголовок Telegram (`X-Telegram-Bot-Api-Secret-Token`), без него — 401. Подключает бота ссылка `…/tg-bot?setup=1&apikey=…`: функция сама вызывает `setWebhook` с адресом из `tg_bot_settings` (его записала программа, из запроса адрес не берётся), повторное открытие безопасно. Мастер привязывается кодом: программа создаёт короткий случайный код, кладёт его в `tg_bot_settings` и показывает ТОЛЬКО в `todo`; с телефона мастера нужно написать боту `/master КОД`. Неверный код получает отказ без подсказок, с одного чата допустимо не больше 5 неверных попыток, после привязки код удаляется (повторная привязка — только новой программой). Часовой пояс хранится в `tg_bot_settings` (`tz`, по умолчанию `Asia/Bishkek`): «завтра», слоты и показ времени считаются в нём, в базе время лежит как `timestamptz`. Занятые слоты бот не показывает; если двое выбрали один свободный слот, второму на подтверждении ответит уникальный индекс: «время занято». Никогда не выводи код привязки в `console.log` и `return`. Программа запускается один раз на пустом проекте; чтобы потом исправить бота, пришли отдельную программу из одного `engine.serverFunction("tg-bot", …)` (с тем же именем бота в секретах и таблицах).
+
+Адрес Telegram API функция берёт из необязательного общего секрета `TELEGRAM_API` (по умолчанию `https://api.telegram.org`).
+
+```js
+// RECIPE telegram
+// Имя бота. Новый бот в этом же проекте — та же программа с другим именем (строчные латинские буквы и цифры).
+const NAME = "bot";
+if (!/^[a-z][a-z0-9]{0,15}$/.test(NAME)) throw new Error("имя бота: строчные латинские буквы и цифры, до 16 знаков, первая — буква");
+const U = NAME.toUpperCase();
+const T = "tg_" + NAME + "_";
+const fill = (src) => src.split("{{n}}").join(NAME).split("{{N}}").join(U);
+
+engine.secret("TG_" + U + "_TOKEN", {help: "токен бота «" + NAME + "» от @BotFather (в Telegram: @BotFather → /newbot)"});
+engine.secret("TG_" + U + "_WEBHOOK_SECRET", {generate: true});
+
+engine.table(T + "services", {title: "text not null unique"});
+engine.table(T + "sessions", {chat_id: "bigint not null unique", bad_tries: "integer not null default 0", service_id: "bigint", starts_at: "timestamptz", updated_at: "timestamptz not null default now()"});
+engine.table(T + "bookings", {
+  chat_id: "bigint not null",
+  client_name: "text",
+  service_id: "bigint not null references " + T + "services(id)",
+  starts_at: "timestamptz not null",
+  created_at: "timestamptz not null default now()"
+});
+engine.sql("create unique index " + T + "bookings_slot on " + T + "bookings (starts_at)");
+engine.table(T + "settings", {key: "text not null unique", value: "text not null"});
+
+const p = engine.project();
+engine.seed(T + "services", [{title: "Стрижка"}, {title: "Маникюр"}]);
+const code = engine.query("select upper(encode(extensions.gen_random_bytes(4), 'hex')) as code")[0].code;
+engine.seed(T + "settings", [
+  {key: "webhook_base", value: p.functionsUrl + "/tg-" + NAME},
+  {key: "tz", value: "Asia/Bishkek"},
+  {key: "master_code", value: code}
+]);
+
+engine.serverFunction("tg-" + NAME, fill(`
+var API = env.get("TELEGRAM_API") || "https://api.telegram.org";
+var TIMES = ["10:00", "12:00", "14:00"];
+
+function header(req, name) {
+  var want = name.toLowerCase();
+  for (var k in req.headers) {
+    if (k.toLowerCase() === want) return req.headers[k];
+  }
+  return "";
+}
+
+function call(method, payload) {
+  var token = env.get("TG_{{N}}_TOKEN") || "";
+  try {
+    var res = fetch(API + "/bot" + token + "/" + method, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    });
+    if (res.status >= 300) console.log("telegram " + method + ": " + res.status);
+    return res;
+  } catch (e) {
+    console.log("telegram " + method + " failed: " + String(e).split(token).join("***"));
+    return null;
+  }
+}
+
+function say(chat, text, buttons) {
+  var body = {chat_id: chat, text: text};
+  if (buttons) body.reply_markup = {inline_keyboard: buttons};
+  return call("sendMessage", body);
+}
+
+function setting(key) {
+  var r = db.query("select value from tg_{{n}}_settings where key = $1", [key]);
+  return r.length ? r[0].value : null;
+}
+
+function tz() { return setting("tz") || "Asia/Bishkek"; }
+
+function allSlots() {
+  var day = db.query("select to_char((now() at time zone $1)::date + 1, 'YYYY-MM-DD') as d", [tz()])[0].d;
+  return TIMES.map(function (t) { return day + "T" + t; });
+}
+
+function freeSlots() {
+  var all = allSlots();
+  var taken = db.query("select to_char(starts_at at time zone $1, 'YYYY-MM-DD HH24:MI') as t from tg_{{n}}_bookings where starts_at >= ($2::timestamp at time zone $1) and starts_at < ($2::timestamp at time zone $1) + interval '1 day'",
+    [tz(), all[0].slice(0, 10)]).map(function (r) { return r.t.replace(" ", "T"); });
+  return all.filter(function (t) { return taken.indexOf(t) < 0; });
+}
+
+function showServices(chat) {
+  var rows = db.query("select id, title from tg_{{n}}_services order by id");
+  say(chat, "Выберите услугу:", rows.map(function (s) {
+    return [{text: s.title, callback_data: "s:" + s.id}];
+  }));
+}
+
+function showTimes(chat) {
+  var free = freeSlots();
+  if (!free.length) return say(chat, "На завтра свободных мест нет. Напишите /start позже.");
+  say(chat, "Выберите время:", free.map(function (t) {
+    return [{text: t.slice(11), callback_data: "t:" + t}];
+  }));
+}
+
+function resetSession(chat) {
+  db.query("insert into tg_{{n}}_sessions (chat_id) values ($1::bigint) on conflict (chat_id) do update set service_id = null, starts_at = null, updated_at = now()", [chat]);
+}
+
+function bindMaster(chat, given) {
+  var tries = db.query("select bad_tries from tg_{{n}}_sessions where chat_id = $1::bigint", [chat]);
+  var code = setting("master_code");
+  if (!code || (tries.length && tries[0].bad_tries >= 5)) return say(chat, "Отказано.");
+  if (!given || given.toUpperCase() !== code) {
+    db.query("insert into tg_{{n}}_sessions (chat_id, bad_tries) values ($1::bigint, 1) on conflict (chat_id) do update set bad_tries = tg_{{n}}_sessions.bad_tries + 1", [chat]);
+    return say(chat, "Отказано.");
+  }
+  db.query("insert into tg_{{n}}_settings (key, value) values ('master_chat_id', $1) on conflict (key) do update set value = excluded.value", [String(chat)]);
+  db.query("delete from tg_{{n}}_settings where key = 'master_code'");
+  db.query("update tg_{{n}}_sessions set bad_tries = 0 where chat_id = $1::bigint", [chat]);
+  return say(chat, "Вы мастер: сюда придут уведомления о новых записях.");
+}
+
+function onMessage(m) {
+  var chat = m.chat.id;
+  var text = (m.text || "").trim();
+  if (text.indexOf("/master") === 0) return bindMaster(chat, text.slice(7).trim());
+  resetSession(chat);
+  showServices(chat);
+}
+
+function onCallback(q) {
+  var chat = q.message.chat.id;
+  var data = q.data || "";
+  call("answerCallbackQuery", {callback_query_id: q.id});
+  if (data.indexOf("s:") === 0) {
+    var sid = parseInt(data.slice(2), 10);
+    if (!db.query("select 1 from tg_{{n}}_services where id = $1::bigint", [sid]).length) return showServices(chat);
+    db.query("insert into tg_{{n}}_sessions (chat_id, service_id) values ($1::bigint, $2::bigint) on conflict (chat_id) do update set service_id = $2::bigint, starts_at = null, updated_at = now()", [chat, sid]);
+    return showTimes(chat);
+  }
+  var s = db.query("select s.service_id, s.starts_at::text as starts_at, to_char(s.starts_at at time zone $2, 'DD.MM HH24:MI') as shown, v.title from tg_{{n}}_sessions s left join tg_{{n}}_services v on v.id = s.service_id where s.chat_id = $1::bigint", [chat, tz()])[0];
+  if (!s || !s.service_id) return showServices(chat);
+  if (data.indexOf("t:") === 0) {
+    var when = data.slice(2);
+    if (allSlots().indexOf(when) < 0) return showTimes(chat);
+    db.query("update tg_{{n}}_sessions set starts_at = ($2 || ':00')::timestamp at time zone $3, updated_at = now() where chat_id = $1::bigint", [chat, when.replace("T", " "), tz()]);
+    return say(chat, s.title + ", " + when.slice(8, 10) + "." + when.slice(5, 7) + " " + when.slice(11) + ". Подтвердить запись?",
+      [[{text: "Подтвердить", callback_data: "ok"}, {text: "Отмена", callback_data: "no"}]]);
+  }
+  if (data === "no") {
+    resetSession(chat);
+    return say(chat, "Запись отменена. Чтобы начать заново, напишите /start");
+  }
+  if (data === "ok") {
+    if (!s.starts_at) return showTimes(chat);
+    var name = (q.from && q.from.first_name) || "клиент";
+    var ins = db.query("insert into tg_{{n}}_bookings (chat_id, client_name, service_id, starts_at) values ($1::bigint, $2, $3::bigint, $4::timestamptz) on conflict (starts_at) do nothing returning id",
+      [chat, name, s.service_id, s.starts_at]);
+    if (!ins.length) {
+      say(chat, "Это время уже занято. Выберите другое:");
+      return showTimes(chat);
+    }
+    resetSession(chat);
+    say(chat, "Вы записаны: " + s.title + ", " + s.shown + ". Ждём вас!");
+    var master = setting("master_chat_id");
+    if (master) say(Number(master), "Новая запись: " + name + ", " + s.title + ", " + s.shown);
+  }
+}
+
+function setup(request) {
+  var token = env.get("TG_{{N}}_TOKEN");
+  var secret = env.get("TG_{{N}}_WEBHOOK_SECRET");
+  if (!token || !secret) return {status: 400, body: "Сначала вставьте токен бота (секрет TG_{{N}}_TOKEN): поле в карточке чата или Панель → Функции → Секреты"};
+  var base = setting("webhook_base");
+  if (!base) return {status: 500, body: "нет настройки webhook_base в таблице tg_{{n}}_settings"};
+  // the gateway takes the header first, so only the header key is known to be valid
+  var key = header(request, "apikey") || request.query.apikey;
+  var res = call("setWebhook", {
+    url: base + "?apikey=" + encodeURIComponent(key),
+    secret_token: secret,
+    allowed_updates: ["message", "callback_query"]
+  });
+  if (!res) return {status: 502, body: "Telegram не ответил"};
+  if (res.status !== 200) return {status: 502, body: "Telegram отказал: " + res.body};
+  return {status: 200, body: "Бот подключён. Напишите ему /start"};
+}
+
+function handler(request) {
+  if (request.method === "GET") {
+    if (request.query.setup === "1") return setup(request);
+    return {status: 200, body: "tg-{{n}} работает"};
+  }
+  var secret = env.get("TG_{{N}}_WEBHOOK_SECRET");
+  if (!secret || header(request, "X-Telegram-Bot-Api-Secret-Token") !== secret) {
+    return {status: 401, body: "unauthorized"};
+  }
+  var update;
+  try { update = JSON.parse(request.body); } catch (e) { return {status: 400, body: "bad json"}; }
+  try {
+    if (update.callback_query) onCallback(update.callback_query);
+    else if (update.message) onMessage(update.message);
+  } catch (e) {
+    console.log("tg-{{n}} error: " + e);
+  }
+  return {status: 200, body: "ok"};
+}
+`));
+
+engine.todo("Откройте ссылку, чтобы подключить бота (после того как вставите токен): " +
+  p.functionsUrl + "/tg-" + NAME + "?setup=1&apikey=" + (p.anonKey || "КЛЮЧ") +
+  (p.anonKey ? "" : " — вставьте вместо КЛЮЧ публичный ключ проекта (api_key) из окна «Ключи проекта»") + ".");
+engine.todo("С телефона мастера напишите боту: /master " + code + " (бот «" + NAME + "») — туда придут уведомления о записях. Код одноразовый, никому его не показывайте.");
+return "бот собран";
+```
+
+Ответ (`todo`) покажет человеку: вставить токен бота в поле в карточке чата и открыть ссылку подключения. Скажи об этом прямо. Проверить диалог сам нельзя (нужен живой Telegram): после подключения попроси человека написать боту `/start`.
+
+## Рецепт: Telegram — реклама в каналы по расписанию
+
+**Только каналы, куда бота добавили сами их владельцы.** Рассылки в чужие каналы и чаты, а тем более от имени обычного аккаунта (не бота), мы не делаем: Telegram блокирует такое как спам, а бот без согласия владельца канала никуда не попадёт, да и не должен.
+
+В проекте может быть несколько ботов, у каждого своё имя; новый бот — та же программа с другим именем (строка `const NAME = "main"` в начале; строчные латинские буквы и цифры, до 16 знаков). Для имени `main`: секреты `TG_MAIN_TOKEN` и `TG_MAIN_WEBHOOK_SECRET`, функции `ads-main`, `ads-main-enqueue`, `ads-main-send`, расписания `ads-main-queue` и `ads-main-send`, таблицы `ad_main_channels`, `ad_main_posts`, `ad_main_queue`. Для имени `promo` везде `promo` вместо `main`. Боты с разными именами не делят секреты и таблицы; не запускай программу с уже занятым именем. Ниже в тексте названия даны для имени `main`.
+
+Что строит программа: таблицы каналов, рекламных постов и очереди отправки; три функции; два расписания; секреты.
+- `ads-main` — webhook. Получает от Telegram `my_chat_member` (изменение статуса бота в чате) и сам ведёт таблицу `ad_main_channels`: бота сделали администратором канала с правом публикации — канал `active = true`; убрали, понизили или лишили права публикации — `active = false`, а то, что для него ещё стояло в очереди, помечается `skipped`. Вручную каналы вносить не надо. Подключает бота ссылка `…/ads-main?setup=1&apikey=…` (она вызывает `setWebhook`; повторное открытие безопасно); без секретного заголовка Telegram webhook отвечает 401.
+- `ads-main-enqueue` — расписание раз в 30 минут: берёт один пост (включён, сегодня между `active_from` и `active_to`, дольше всех не ставившийся в очередь) и ставит его в очередь `ad_main_queue` во все активные каналы.
+- `ads-main-send` — расписание раз в минуту: отправляет из очереди не больше 9 сообщений за запуск (потолок 10 `fetch` за запуск) и пишет итог в строку очереди: `sent` («вышло») или `failed` с причиной («бота убрали …», текст ошибки Telegram); от Telegram `429` запуск останавливается и ждёт следующего.
+
+Лимиты Telegram учтены: около 30 сообщений в секунду на бота и 20 сообщений в минуту в одну группу или канал. Здесь не больше 9 сообщений в минуту всего и не больше одного в минуту в один канал (в очереди одного канала — по одному сообщению за запуск), так что до лимитов далеко; если каналов станет больше сотни, очередь просто разойдётся на несколько минут.
+
+Таблица `ad_main_posts` — это сама реклама, её наполняет человек: `body` — текст, `image_url` — ссылка на картинку (необязательно; картинка с текстом до 1000 знаков уходит одним сообщением-фото, иначе ссылка на картинку добавляется к тексту), `active_from` / `active_to` — когда показывать (необязательно), `enabled` — включён ли пост. Функции расписания проверяют заголовок `X-Engine-Schedule`: вручную по адресу они ничего не делают (403).
+
+Адрес Telegram API функции берут из необязательного общего секрета `TELEGRAM_API` (по умолчанию `https://api.telegram.org`).
+
+```js
+// RECIPE ads
+// Имя бота. Ещё один рекламный бот в этом же проекте — та же программа с другим именем (строчные латинские буквы и цифры).
+const NAME = "main";
+if (!/^[a-z][a-z0-9]{0,15}$/.test(NAME)) throw new Error("имя бота: строчные латинские буквы и цифры, до 16 знаков, первая — буква");
+const U = NAME.toUpperCase();
+const A = "ad_" + NAME + "_";
+const fill = (src) => src.split("{{n}}").join(NAME).split("{{N}}").join(U);
+
+engine.secret("TG_" + U + "_TOKEN", {help: "токен бота «" + NAME + "» от @BotFather (в Telegram: @BotFather → /newbot)"});
+engine.secret("TG_" + U + "_WEBHOOK_SECRET", {generate: true});
+
+engine.table(A + "channels", {
+  chat_id: "bigint not null unique",
+  title: "text",
+  active: "boolean not null default false",
+  updated_at: "timestamptz not null default now()"
+});
+engine.table(A + "posts", {
+  body: "text not null",
+  image_url: "text",
+  active_from: "timestamptz",
+  active_to: "timestamptz",
+  enabled: "boolean not null default true",
+  last_queued_at: "timestamptz"
+});
+engine.table(A + "queue", {
+  chat_id: "bigint not null",
+  post_id: "bigint not null references " + A + "posts(id)",
+  status: "text not null default 'pending'",
+  result: "text",
+  attempts: "integer not null default 0",
+  claimed_at: "timestamptz",
+  created_at: "timestamptz not null default now()",
+  sent_at: "timestamptz"
+});
+engine.sql("create index " + A + "queue_pending on " + A + "queue (status, id)");
+
+const p = engine.project();
+
+const COMMON = `
+var API = env.get("TELEGRAM_API") || "https://api.telegram.org";
+
+function header(req, name) {
+  var want = name.toLowerCase();
+  for (var k in req.headers) {
+    if (k.toLowerCase() === want) return req.headers[k];
+  }
+  return "";
+}
+
+function call(method, payload) {
+  var token = env.get("TG_{{N}}_TOKEN") || "";
+  try {
+    return fetch(API + "/bot" + token + "/" + method, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    });
+  } catch (e) {
+    console.log("telegram " + method + " failed: " + String(e).split(token).join("***"));
+    return null;
+  }
+}
+
+function setActive(chat, title, active) {
+  db.query("insert into ad_{{n}}_channels (chat_id, title, active, updated_at) values ($1::bigint, $2, $3::boolean, now()) on conflict (chat_id) do update set title = excluded.title, active = excluded.active, updated_at = now()", [chat, title, active]);
+  if (!active) {
+    db.query("update ad_{{n}}_queue set status = 'skipped', result = 'канал отключён: бота убрали или лишили права публикации', sent_at = now() where chat_id = $1::bigint and status = 'pending'", [chat]);
+  }
+}
+`;
+
+engine.serverFunction("ads-" + NAME, fill(COMMON + `
+function onMyChatMember(m) {
+  if (!m.chat || m.chat.type !== "channel") return;
+  var st = m.new_chat_member || {};
+  var active = st.status === "administrator" && st.can_post_messages === true;
+  setActive(m.chat.id, m.chat.title || "", active);
+  console.log("канал " + m.chat.id + ": " + (active ? "активен" : "неактивен") + " (" + st.status + ")");
+}
+
+function setup(request) {
+  var token = env.get("TG_{{N}}_TOKEN");
+  var secret = env.get("TG_{{N}}_WEBHOOK_SECRET");
+  if (!token || !secret) return {status: 400, body: "Сначала вставьте токен бота (секрет TG_{{N}}_TOKEN): поле в карточке чата или Панель → Функции → Секреты"};
+  // the gateway takes the header first, so only the header key is known to be valid
+  var key = header(request, "apikey") || request.query.apikey;
+  var res = call("setWebhook", {
+    url: "` + p.functionsUrl + `/ads-{{n}}?apikey=" + encodeURIComponent(key),
+    secret_token: secret,
+    allowed_updates: ["my_chat_member"]
+  });
+  if (!res) return {status: 502, body: "Telegram не ответил"};
+  if (res.status !== 200) return {status: 502, body: "Telegram отказал: " + res.body};
+  return {status: 200, body: "Бот подключён. Добавьте его администратором в канал с правом публикации сообщений."};
+}
+
+function handler(request) {
+  if (request.method === "GET") {
+    if (request.query.setup === "1") return setup(request);
+    return {status: 200, body: "ads-{{n}} работает"};
+  }
+  var secret = env.get("TG_{{N}}_WEBHOOK_SECRET");
+  if (!secret || header(request, "X-Telegram-Bot-Api-Secret-Token") !== secret) {
+    return {status: 401, body: "unauthorized"};
+  }
+  var update;
+  try { update = JSON.parse(request.body); } catch (e) { return {status: 400, body: "bad json"}; }
+  try {
+    if (update.my_chat_member) onMyChatMember(update.my_chat_member);
+  } catch (e) {
+    console.log("ads-{{n}} error: " + e);
+  }
+  return {status: 200, body: "ok"};
+}
+`));
+
+engine.serverFunction("ads-" + NAME + "-enqueue", fill(COMMON + `
+function handler(request) {
+  if (!header(request, "X-Engine-Schedule")) return {status: 403, body: "только по расписанию"};
+  var post = db.query("select id from ad_{{n}}_posts where enabled and (active_from is null or active_from <= now()) and (active_to is null or active_to > now()) order by last_queued_at nulls first, id limit 1");
+  if (!post.length) return "нет подходящих постов";
+  var n = db.query("with ins as (insert into ad_{{n}}_queue (chat_id, post_id) select chat_id, $1::bigint from ad_{{n}}_channels where active returning 1) select count(*)::int as n from ins", [post[0].id])[0].n;
+  db.query("update ad_{{n}}_posts set last_queued_at = now() where id = $1::bigint", [post[0].id]);
+  return "пост " + post[0].id + " поставлен в очередь, каналов: " + n;
+}
+`));
+
+engine.serverFunction("ads-" + NAME + "-send", fill(COMMON + `
+var PER_RUN = 9;
+
+function send(row) {
+  var text = row.body || "";
+  var img = row.image_url || "";
+  var res;
+  if (img && text.length <= 1000) {
+    res = call("sendPhoto", {chat_id: row.chat_id, photo: img, caption: text});
+  } else {
+    res = call("sendMessage", {chat_id: row.chat_id, text: img ? text + String.fromCharCode(10) + img : text});
+  }
+  if (!res) return {ok: false, retry: true, text: "Telegram не ответил"};
+  var j = {};
+  try { j = JSON.parse(res.body); } catch (e) {}
+  if (res.status === 200 && j.ok) return {ok: true};
+  var code = j.error_code || res.status;
+  return {
+    ok: false, code: code, text: j.description || ("ответ " + res.status),
+    wait: j.parameters && j.parameters.retry_after,
+    retry: code === 429 || code >= 500,
+    gone: code === 403 || (code === 400 && /chat not found|kicked|not a member|not enough rights|have no rights/i.test(j.description || ""))
+  };
+}
+
+function handler(request) {
+  if (!header(request, "X-Engine-Schedule")) return {status: 403, body: "только по расписанию"};
+  db.query("update ad_{{n}}_queue set status = 'failed', result = 'неизвестно, вышло ли: запуск прервали', sent_at = now() where status = 'sending' and claimed_at < now() - interval '10 minutes'");
+  var rows = db.query("select q.id, q.chat_id, q.attempts, p.body, p.image_url from (select distinct on (chat_id) id, chat_id, post_id, attempts from ad_{{n}}_queue where status = 'pending' order by chat_id, id) q join ad_{{n}}_channels c on c.chat_id = q.chat_id and c.active join ad_{{n}}_posts p on p.id = q.post_id order by q.id limit " + PER_RUN);
+  var sent = 0, failed = 0, stopped = "";
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    db.query("update ad_{{n}}_queue set status = 'sending', claimed_at = now(), attempts = attempts + 1 where id = $1::bigint", [row.id]);
+    var r = send(row);
+    if (r.ok) {
+      db.query("update ad_{{n}}_queue set status = 'sent', result = 'вышло', sent_at = now() where id = $1::bigint", [row.id]);
+      sent++;
+      continue;
+    }
+    if (r.retry && row.attempts + 1 < 3) {
+      db.query("update ad_{{n}}_queue set status = 'pending', result = $2 where id = $1::bigint", [row.id, r.text]);
+      if (r.code === 429) { stopped = "Telegram просит подождать " + (r.wait || "?") + " с"; break; }
+      continue;
+    }
+    var why = r.gone ? "бота убрали из канала или у него нет права публикации: " + r.text : r.text;
+    db.query("update ad_{{n}}_queue set status = 'failed', result = $2, sent_at = now() where id = $1::bigint", [row.id, why]);
+    failed++;
+    if (r.gone) setActive(row.chat_id, "", false);
+  }
+  return "вышло: " + sent + ", ошибок: " + failed + (stopped ? ", остановились: " + stopped : "");
+}
+`));
+
+engine.schedule("ads-" + NAME + "-queue", "ads-" + NAME + "-enqueue", {every: "30m"});
+engine.schedule("ads-" + NAME + "-send", "ads-" + NAME + "-send", {every: "1m"});
+
+engine.todo("Откройте ссылку, чтобы подключить бота (после того как вставите токен): " +
+  p.functionsUrl + "/ads-" + NAME + "?setup=1&apikey=" + (p.anonKey || "КЛЮЧ") +
+  (p.anonKey ? "" : " — вставьте вместо КЛЮЧ публичный ключ проекта (api_key) из окна «Ключи проекта»") + ".");
+engine.todo("В каждом канале, где хотите показывать рекламу, владелец канала сам добавляет бота администратором с правом «Публикация сообщений». Канал появится в таблице " + A + "channels сам.");
+engine.todo("Добавьте рекламу в таблицу " + A + "posts (Панель → Таблицы): body — текст, image_url — ссылка на картинку (необязательно), active_from и active_to — когда показывать. Пост уйдёт в каналы в ближайшие 30 минут.");
+return "реклама в каналы собрана";
+```
+
+Ответ (`todo`) покажет человеку: вставить токен бота в поле в карточке чата, открыть ссылку подключения, добавить бота в каналы и написать рекламу в `ad_main_posts`. Скажи об этом прямо. Проверить показ сам нельзя (нужен живой Telegram): после подключения попроси человека добавить бота в тестовый канал и посмотреть таблицу `ad_main_channels`.
+

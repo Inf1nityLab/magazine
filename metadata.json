@@ -1,0 +1,6 @@
+{
+  "name": "Атлас — Личный кабинет",
+  "description": "Регистрация с именем и номером телефона, вход по email и паролю и главная страница профиля.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
